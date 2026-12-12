@@ -8,7 +8,8 @@
 - user_limits  — дневной лимит запросов к ИИ для каждого пользователя
 - feedback     — ответы пользователей на опрос /feedback
 - users        — все пользователи бота и дата первого визита (для /stats)
-- payments     — оплаченные счета Crypto Bot (/subscribe); каждый счёт продлевает доступ только один раз
+- payments     — устарела: счета платной подписки, которой больше нет. Таблица остаётся в старых базах,
+                 бот её не создаёт и не читает
 """
 
 import logging
@@ -16,7 +17,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date
 
-from config import DATABASE_PATH, TRIAL_DAYS
+from config import DATABASE_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +110,9 @@ def init_db():
             """
         )
 
-        # Ответы на опрос /feedback.
-        # is_interested: "yes" / "no"; will_pay: "yes" / "free" (только бесплатно)
+        # Ответы на опрос /feedback. is_interested: "yes" / "no".
+        # will_pay ("yes" / "free") — ответ на вопрос о платной подписке из старой версии опроса;
+        # у новых отзывов NULL
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS feedback (
@@ -120,18 +122,6 @@ def init_db():
                 will_pay TEXT,
                 suggestions TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-
-        # Оплаченные счета: invoice_id — PRIMARY KEY, поэтому повторное «Я оплатил» не продлит доступ дважды
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS payments (
-                invoice_id TEXT PRIMARY KEY,
-                user_id INTEGER,
-                plan TEXT,
-                paid_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -149,16 +139,12 @@ def init_db():
         )
         # last_context — последний текст новостей или ответа ИИ, отправленный пользователю (для /theory).
         # Колонка появилась позже, поэтому для старой базы добавляем её отдельно
-        # trial_end_date — конец пробного периода (UTC), paid_until — конец оплаченной подписки (UTC)
+        # В старых базах есть ещё колонки trial_end_date и paid_until (пробный период и платная подписка).
+        # Бот теперь бесплатный и их не использует; удалять не стали, чтобы не пересоздавать таблицу users
         user_columns = [row["name"] for row in conn.execute("PRAGMA table_info(users)")]
-        for column, column_type in [
-            ("last_context", "TEXT"),
-            ("trial_end_date", "DATETIME"),
-            ("paid_until", "DATETIME"),
-        ]:
-            if column not in user_columns:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {column} {column_type}")
-                logger.info("В таблицу users добавлена колонка %s", column)
+        if "last_context" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN last_context TEXT")
+            logger.info("В таблицу users добавлена колонка last_context")
         # Пользователей, которые были до появления таблицы users, переносим из других таблиц.
         # Когда они пришли впервые — неизвестно, поэтому first_seen = NULL (в «новых сегодня» не попадут).
         # Эти таблицы уже созданы выше
@@ -167,13 +153,6 @@ def init_db():
                 f"INSERT OR IGNORE INTO users (user_id, first_seen, last_seen) "
                 f"SELECT DISTINCT user_id, NULL, NULL FROM {table} WHERE user_id IS NOT NULL"
             )
-        # Пользователи, пришедшие до появления пробного периода, получают полные TRIAL_DAYS с этого момента
-        started = conn.execute(
-            "UPDATE users SET trial_end_date = datetime('now', ?) WHERE trial_end_date IS NULL",
-            (f"+{TRIAL_DAYS} days",),
-        ).rowcount
-        if started:
-            logger.info("Пробный период на %d дн. начат для существующих пользователей: %d", TRIAL_DAYS, started)
     logger.info("База данных инициализирована: %s", DATABASE_PATH)
 
 
@@ -454,90 +433,31 @@ def check_and_update_limit(user_id, limit):
     return True
 
 
-def save_feedback(user_id, is_interested, will_pay, suggestions):
-    """
-    Сохраняет ответ на опрос /feedback. Возвращает id записи.
-    is_interested — "yes" или "no", will_pay — "yes" или "free".
-    """
+def save_feedback(user_id, is_interested, suggestions):
+    """Сохраняет ответ на опрос /feedback. Возвращает id записи. is_interested — "yes" или "no"."""
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO feedback (user_id, is_interested, will_pay, suggestions) VALUES (?, ?, ?, ?)",
-            (user_id, is_interested, will_pay, suggestions),
+            "INSERT INTO feedback (user_id, is_interested, suggestions) VALUES (?, ?, ?)",
+            (user_id, is_interested, suggestions),
         )
         new_id = cursor.lastrowid
-    logger.info(
-        "Отзыв id=%s от user_id=%s: интересно=%s, платить=%s", new_id, user_id, is_interested, will_pay
-    )
+    logger.info("Отзыв id=%s от user_id=%s: интересно=%s", new_id, user_id, is_interested)
     return new_id
 
 
 def register_user(user_id):
     """
-    Отмечает визит пользователя: у старого обновляется last_seen,
-    новый добавляется и сразу получает пробный период на TRIAL_DAYS дней.
-    Вызывается перед любой командой, поэтому триал начинается с первого сообщения (обычно это /start).
+    Отмечает визит пользователя: новый добавляется, у старого обновляется last_seen.
+    Вызывается перед любой командой или кнопкой.
     """
     with get_connection() as conn:
         conn.execute(
             """
-            INSERT INTO users (user_id, trial_end_date) VALUES (?, datetime('now', ?))
+            INSERT INTO users (user_id) VALUES (?)
             ON CONFLICT(user_id) DO UPDATE SET last_seen = CURRENT_TIMESTAMP
             """,
-            (user_id, f"+{TRIAL_DAYS} days"),
+            (user_id,),
         )
-
-
-def get_trial_end_date(user_id):
-    """
-    Конец пробного периода пользователя: "ГГГГ-ММ-ДД ЧЧ:ММ:СС" (UTC).
-    Пользователя нет в базе или у него нет даты (запись создана в обход register_user) — начинаем триал сейчас.
-    """
-    with get_connection() as conn:
-        row = conn.execute("SELECT trial_end_date FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        if row is None or row["trial_end_date"] is None:
-            conn.execute(
-                """
-                INSERT INTO users (user_id, trial_end_date) VALUES (?, datetime('now', ?))
-                ON CONFLICT(user_id) DO UPDATE SET trial_end_date = excluded.trial_end_date
-                """,
-                (user_id, f"+{TRIAL_DAYS} days"),
-            )
-            row = conn.execute("SELECT trial_end_date FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    return row["trial_end_date"]
-
-
-def get_paid_until(user_id):
-    """Конец оплаченной подписки "ГГГГ-ММ-ДД ЧЧ:ММ:СС" (UTC) или None, если пользователь не платил."""
-    with get_connection() as conn:
-        row = conn.execute("SELECT paid_until FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    return row["paid_until"] if row else None
-
-
-def activate_subscription(invoice_id, user_id, plan, days):
-    """
-    Засчитывает оплаченный счёт: продлевает доступ на days дней.
-    Отсчёт — от самой поздней даты из «сейчас», конца подписки и конца пробного периода,
-    чтобы оплаченные дни не сгорали. Возвращает новый paid_until или None, если счёт уже был засчитан.
-    """
-    with get_connection() as conn:
-        inserted = conn.execute(
-            "INSERT OR IGNORE INTO payments (invoice_id, user_id, plan) VALUES (?, ?, ?)",
-            (str(invoice_id), user_id, plan),
-        ).rowcount
-        if not inserted:
-            return None
-        # Даты в базе — строки "ГГГГ-ММ-ДД ЧЧ:ММ:СС", их можно сравнивать как текст; NULL -> ''
-        conn.execute(
-            """
-            UPDATE users SET paid_until = datetime(
-                max(datetime('now'), coalesce(paid_until, ''), coalesce(trial_end_date, '')), ?
-            ) WHERE user_id = ?
-            """,
-            (f"+{days} days", user_id),
-        )
-        row = conn.execute("SELECT paid_until FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    logger.info("Подписка %s по счёту %s: user_id=%s, доступ до %s", plan, invoice_id, user_id, row["paid_until"])
-    return row["paid_until"]
 
 
 def save_last_context(user_id, text):
@@ -563,7 +483,7 @@ def get_feedbacks(limit=20):
     """Последние limit отзывов (словари), от новых к старым — для /feedbacks."""
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT user_id, is_interested, will_pay, suggestions, created_at FROM feedback "
+            "SELECT user_id, is_interested, suggestions, created_at FROM feedback "
             "ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -573,13 +493,12 @@ def get_feedbacks(limit=20):
 def get_feedback_summary():
     """
     Сводка по ВСЕМ отзывам (а не только по последним):
-    {"total": N, "interested": {"yes": X, "no": Y}, "pay": {"yes": A, "free": B}}.
+    {"total": N, "interested": {"yes": X, "no": Y}}.
     """
     with get_connection() as conn:
         total = conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
         interested = dict(conn.execute("SELECT is_interested, COUNT(*) FROM feedback GROUP BY is_interested").fetchall())
-        pay = dict(conn.execute("SELECT will_pay, COUNT(*) FROM feedback GROUP BY will_pay").fetchall())
-    return {"total": total, "interested": interested, "pay": pay}
+    return {"total": total, "interested": interested}
 
 
 def get_total_users():
