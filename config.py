@@ -20,8 +20,6 @@ TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-# Токен приложения Crypto Pay (@CryptoBot) для оплаты подписки. Не задан — оплата работает в тестовом режиме
-CRYPTO_BOT_TOKEN = os.getenv("CRYPTO_BOT_TOKEN")
 
 # --- Необязательные настройки (есть значения по умолчанию) ---
 # "or" нужен, чтобы пустая строка в .env тоже заменялась на значение по умолчанию
@@ -42,8 +40,8 @@ DAILY_AI_LIMIT = int(_daily_limit) if _daily_limit.isdigit() else 15
 # Telegram id администратора (команда /stats). Не задан — /stats недоступна никому
 _admin_id = (os.getenv("ADMIN_ID") or "").strip()
 ADMIN_ID = int(_admin_id) if _admin_id.isdigit() else None
-# Пробный период: столько дней полного доступа получает каждый новый пользователь
-TRIAL_DAYS = 7
+# Донаты в Telegram Stars (/donate): суммы кнопок в звёздах
+DONATE_AMOUNTS = [25, 100, 500]
 
 # Сайт с материалами (учебник, симулятор DeFi Compass). Полную ссылку можно задать в .env
 LANDING_URL = os.getenv("LANDING_URL") or "https://spectrum-gerbera-694.notion.site/"

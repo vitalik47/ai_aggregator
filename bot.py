@@ -3,7 +3,7 @@ Telegram-бот (aiogram 3).
 
 Команды:
 /start, /help — справка
-/news         — последние события из базы (без GPT; доступна и после пробного периода)
+/news         — последние события из базы (без GPT)
 /sources      — откуда бот берёт новости (список Telegram-каналов и RSS-лент)
 /top          — 5 событий с самой высокой важностью insider_score (DeFi-новости получают бонус DEFI_PRIORITY_BONUS)
 /briefing     — главное за 24 часа от Агента №3 (доступна всем, даже при ALLOWED_USER_IDS)
@@ -16,18 +16,15 @@ Telegram-бот (aiogram 3).
                 или из последнего ответа (users.last_context)
                 + ссылка на сайт с материалами (LANDING_URL)
 /settings     — выбор тем (таблица user_preferences); /briefing учитывает их
-/feedback     — опрос из 3 шагов (FSM), ответы сохраняются в таблицу feedback.
+/feedback     — опрос из 2 шагов (FSM), ответы сохраняются в таблицу feedback.
                 Кнопка «Отменить» на каждом шаге; любая команда или кнопка меню тоже отменяет опрос
 /stats        — статистика (пользователи, запросы к ИИ) — только для ADMIN_ID из .env
 /feedbacks    — сводка и последние отзывы из /feedback — только для ADMIN_ID, скрыта из справки и меню
-/subscribe    — подписка: кнопки «Месяц — 5 USDT» и «Год — 50 USDT», счёт через Crypto Bot (payment.py).
-                Кнопка «Я оплатил» проверяет счёт и продлевает доступ (users.paid_until).
-                Без CRYPTO_BOT_TOKEN — тестовый режим, доступный только администратору
+/donate       — добровольный донат в Telegram Stars (currency XTR): кнопки с суммами DONATE_AMOUNTS из config.py.
+                Донат ничего не открывает: все функции бота бесплатны для всех
 Любой текст   — вопрос Агенту №3 (текст с «/» — неизвестная команда, в ИИ не отправляется)
 
-Пробный период: новый пользователь получает TRIAL_DAYS дней полного доступа (users.trial_end_date).
-После него /top, /briefing, /research, /theory и вопросы к ИИ закрыты (check_access),
-пока нет оплаченной подписки (users.paid_until), а бот предлагает /subscribe и /feedback. Администратору доступно всё.
+Бот бесплатный: все функции доступны всем пользователям без оплаты.
 
 Запросы к ИИ (вопросы, /briefing, /research, /theory и кнопки брифинга и справки) ограничены: DAILY_AI_LIMIT в день
 на пользователя (таблица user_limits).
@@ -40,6 +37,7 @@ Telegram-бот (aiogram 3).
 import asyncio
 import html
 import logging
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -55,27 +53,26 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
     LinkPreviewOptions,
     Message,
+    PreCheckoutQuery,
 )
 
 from agent_3_assistant import ERROR_TEXT, answer_question, make_briefing
 from agent_4_researcher import research_topic
 from agent_5_teacher import explain_term
-from payment import ASSET, PLANS, check_payment, create_invoice
 from config import (
     ADMIN_ID,
     ALLOWED_USER_IDS,
-    CRYPTO_BOT_TOKEN,
     DAILY_AI_LIMIT,
+    DONATE_AMOUNTS,
     LANDING_URL,
     TARGET_CHANNELS,
     TARGET_WEBSITES,
     TELEGRAM_BOT_TOKEN,
-    TRIAL_DAYS,
 )
 from database import (
-    activate_subscription,
     check_and_update_limit,
     get_ai_requests_today,
     get_events_by_entity,
@@ -84,11 +81,9 @@ from database import (
     get_feedbacks,
     get_last_context,
     get_new_users_today,
-    get_paid_until,
     get_recent_events,
     get_sentiment_stats,
     get_total_users,
-    get_trial_end_date,
     get_user_preferences,
     init_db,
     register_user,
@@ -158,22 +153,20 @@ COMMANDS_TEXT = (
     f"Учебник и симулятор DeFi Compass — скоро на сайте: {LANDING_URL}\n\n"
     "⚙️ Настройки\n"
     "/settings — Темы для брифинга (BTC, ETH, SOL, DeFi)\n"
-    "/subscribe — Подписка (оплата в USDT через @CryptoBot)\n"
     "/feedback — Оставить отзыв о боте\n"
     "/help — Эта справка\n\n"
-    "⏳ Доступ\n"
-    f"Всем новым пользователям дается {TRIAL_DAYS} дней полного доступа ко всем функциям."
+    "⭐ Поддержка\n"
+    "Бот бесплатный для всех. Если он вам полезен — поддержите проект звёздами Telegram: /donate"
 )
 
-# Приветствие на /start. Между приветствием и командами start_text() вставляет срок доступа —
-# так его видно сразу, а не в конце длинного списка
+# Приветствие на /start
 START_GREETING = (
     "Привет! Я — Crypto Brief 42, твой ИИ-аналитик.\n"
     "Я не просто собираю новости, я их читаю, анализирую и делаю выводы за тебя."
 )
 START_COMMANDS = f"{COMMANDS_TEXT}\n\n👇 Или выбери ИИ-функцию ниже:"
 
-# Справка: срок доступа help_text() вставляет сразу после заголовка
+# Справка
 HELP_TITLE = "📖 Справка Crypto Brief 42:"
 HELP_TEXT = f"{COMMANDS_TEXT}\n\n👇 Или нажмите кнопку:"
 # Этот блок видит в справке только администратор (ADMIN_ID)
@@ -182,12 +175,6 @@ ADMIN_HELP_TEXT = (
     "/stats — статистика бота\n\n"
 )
 
-# Пробный период закончился: идёт тестирование, поэтому просим отзыв
-TRIAL_ENDED_TEXT = (
-    "🔒 Пробный период закончился. Спасибо, что тестировали бота!\n\n"
-    "💳 Чтобы продолжить пользоваться всеми функциями, оформите подписку: /subscribe\n"
-    "Отзыв о боте можно оставить через /feedback — это поможет нам сделать его лучше."
-)
 NO_RIGHTS_TEXT = "У вас нет прав"
 
 # Кнопки под /start и /help. callback_data — что именно нажали (обрабатывается в on_button).
@@ -226,6 +213,9 @@ MENU_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[
         InlineKeyboardButton(text="💬 Фидбек", callback_data="feedback"),
         InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings"),
         InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
+    ],
+    [
+        InlineKeyboardButton(text="⭐ Поддержать проект", callback_data="donate"),
     ],
 ])
 # Меню администратора: то же самое + кнопка статистики
@@ -279,62 +269,14 @@ def is_allowed(user_id):
     return not ALLOWED_USER_IDS or user_id in ALLOWED_USER_IDS or is_admin(user_id)
 
 
-def parse_utc(value):
-    """'2026-11-02 16:30:00' (UTC, как в базе) -> datetime с часовым поясом UTC."""
-    return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-
-
-def check_access(user_id):
-    """
-    Есть ли полный доступ.
-    True — администратор, пробный период ещё идёт или есть оплаченная подписка; иначе False.
-    """
-    if is_admin(user_id):
-        return True
-    now = datetime.now(timezone.utc)
-    if has_subscription(user_id, now):
-        return True
-    return now < parse_utc(get_trial_end_date(user_id))
-
-
-def has_subscription(user_id, now):
-    paid_until = get_paid_until(user_id)
-    return paid_until is not None and now < parse_utc(paid_until)
-
-
-def access_status_text(user_id):
-    """Строка о доступе пользователя для /start и /help."""
-    if is_admin(user_id):
-        return "🔐 Вы администратор: доступ ко всем функциям без ограничений."
-    now = datetime.now(timezone.utc)
-    if has_subscription(user_id, now):
-        return f"💎 Подписка активна до {format_date(get_paid_until(user_id))}"
-    trial_end_date = get_trial_end_date(user_id)
-    left = parse_utc(trial_end_date) - now
-    if left.total_seconds() <= 0:
-        return "🔒 Пробный период закончился. Оформить подписку: /subscribe\nОставить отзыв: /feedback"
-    # Округляем вверх: осталось 6 дней и 2 часа -> «7 дн.»
-    days_left = left.days + (1 if left.seconds else 0)
-    return f"⏳ Пробный период до {format_date(trial_end_date)} (осталось дней: {days_left})"
-
-
-async def trial_ok(message: Message, user_id):
-    """Проверка пробного периода перед платной функцией: если он закончился — отвечает и возвращает False."""
-    if check_access(user_id):
-        return True
-    logger.info("Пробный период закончился: user_id=%s", user_id)
-    await message.answer(TRIAL_ENDED_TEXT)
-    return False
-
-
 def start_text(user_id):
-    """Приветствие: сразу после него — срок доступа пользователя, потом команды."""
-    return f"{START_GREETING}\n\n{access_status_text(user_id)}\n\n{START_COMMANDS}"
+    """Приветствие и список команд."""
+    return f"{START_GREETING}\n\n{START_COMMANDS}"
 
 
 def help_text(user_id):
-    """Справка: срок доступа — сразу под заголовком; администратору — ещё блок его команд перед кнопками."""
-    text = f"{HELP_TITLE}\n\n{access_status_text(user_id)}\n\n{HELP_TEXT}"
+    """Справка; администратору — ещё блок его команд перед кнопками."""
+    text = f"{HELP_TITLE}\n\n{HELP_TEXT}"
     if is_admin(user_id):
         footer = "👇 Или нажмите кнопку:"
         text = text.replace(footer, ADMIN_HELP_TEXT + footer)
@@ -700,11 +642,10 @@ def feedbacks_messages():
     summary = get_feedback_summary()
     if not summary["total"]:
         return ["📊 Отзывов пока нет."]
-    interested, pay = summary["interested"], summary["pay"]
+    interested = summary["interested"]
     head = (
         f"📊 <b>Сводка по отзывам (всего: {summary['total']}):</b>\n"
-        f"👍 Интересен формат: Да — {interested.get('yes', 0)}, Нет — {interested.get('no', 0)}\n"
-        f"💰 Готовы платить $5: Да — {pay.get('yes', 0)}, Только бесплатно — {pay.get('free', 0)}\n\n"
+        f"👍 Интересен формат: Да — {interested.get('yes', 0)}, Нет — {interested.get('no', 0)}\n\n"
         "📝 <b>Последние отзывы:</b>"
     )
 
@@ -714,10 +655,9 @@ def feedbacks_messages():
         if len(suggestion) > MAX_SUGGESTION_CHARS:
             suggestion = suggestion[:MAX_SUGGESTION_CHARS] + "…"
         interest_icon = {"yes": "👍", "no": "👎"}.get(fb["is_interested"], "—")
-        pay_icon = {"yes": "💰", "free": "🆓"}.get(fb["will_pay"], "—")
         items.append(
             f"{n}. {format_date(fb['created_at'])} (ID: {fb['user_id']}) | Интерес: {interest_icon} | "
-            f"Оплата: {pay_icon} | Пожелание: «{html.escape(suggestion)}»"
+            f"Пожелание: «{html.escape(suggestion)}»"
         )
 
     messages = []
@@ -760,8 +700,6 @@ async def cmd_news(message: Message):
 async def cmd_top(message: Message):
     if not await check_allowed(message):
         return
-    if not await trial_ok(message, message.from_user.id):
-        return
     text = top_text()
     remember_context(message.from_user.id, text)
     await send_long(message, text)
@@ -769,10 +707,8 @@ async def cmd_top(message: Message):
 
 @dp.message(Command("briefing"))
 async def cmd_briefing(message: Message):
-    # Без check_allowed: брифинг доступен всем, даже при ALLOWED_USER_IDS (но только в пробный период)
+    # Без check_allowed: брифинг доступен всем, даже при ALLOWED_USER_IDS
     logger.info("Брифинг для user_id=%s", message.from_user.id)
-    if not await trial_ok(message, message.from_user.id):
-        return
     if not ai_limit_ok(message.from_user.id):
         await message.answer(LIMIT_TEXT)
         return
@@ -786,8 +722,6 @@ async def cmd_briefing(message: Message):
 async def cmd_research(message: Message, command: CommandObject):
     """/research вопрос — развёрнутый ответ Агента №4 по новостям за 7 дней."""
     if not await check_allowed(message):
-        return
-    if not await trial_ok(message, message.from_user.id):
         return
     question = (command.args or "").strip()
     if not question:
@@ -841,14 +775,13 @@ async def cmd_entity(message: Message, command: CommandObject):
 
 
 # ============================================================
-# Обратная связь (/feedback): опрос из 3 шагов через FSM
+# Обратная связь (/feedback): опрос из 2 шагов через FSM
 # ============================================================
 
 class FeedbackForm(StatesGroup):
     """Шаги опроса. Состояние хранится в памяти бота отдельно для каждого пользователя."""
     interested = State()   # Шаг 1: интересен ли формат
-    will_pay = State()     # Шаг 2: готов ли платить
-    suggestions = State()  # Шаг 3: что добавить (текст)
+    suggestions = State()  # Шаг 2: что добавить (текст)
 
 
 # Кнопка «Отменить» — на каждом шаге опроса
@@ -860,19 +793,11 @@ FEEDBACK_INTERESTED_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[
     ],
     FEEDBACK_CANCEL_ROW,
 ])
-FEEDBACK_PAY_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[
-    [
-        InlineKeyboardButton(text="💰 Да", callback_data="fb:pay:yes"),
-        InlineKeyboardButton(text="🆓 Только бесплатно", callback_data="fb:pay:free"),
-    ],
-    FEEDBACK_CANCEL_ROW,
-])
 FEEDBACK_TEXT_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[FEEDBACK_CANCEL_ROW])
 FEEDBACK_CANCELLED_TEXT = "Опрос отменён. Пройти заново: /feedback"
 # Ответ в базе -> подпись для пользователя
 FEEDBACK_ANSWER_LABELS = {
     "interested": {"yes": "👍 Да", "no": "👎 Нет"},
-    "pay": {"yes": "💰 Да", "free": "🆓 Только бесплатно"},
 }
 
 
@@ -881,7 +806,7 @@ async def start_feedback(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(FeedbackForm.interested)
     await message.answer(
-        "💬 Обратная связь — 3 коротких вопроса.\n\nШаг 1/3. Интересен ли вам формат бота?",
+        "💬 Обратная связь — 2 коротких вопроса.\n\nШаг 1/2. Интересен ли вам формат бота?",
         reply_markup=FEEDBACK_INTERESTED_KEYBOARD,
     )
 
@@ -905,7 +830,7 @@ def in_feedback(current_state):
 async def leave_feedback(handler, event, data):
     """
     Любая команда (/news, /help...) или кнопка меню во время опроса отменяет опрос.
-    Иначе брошенный на шаге 3 опрос «съел» бы следующий вопрос пользователя как отзыв.
+    Иначе брошенный на шаге 2 опрос «съел» бы следующий вопрос пользователя как отзыв.
     """
     state = data.get("state")
     if isinstance(event, Message):
@@ -927,25 +852,13 @@ async def cmd_feedback(message: Message, state: FSMContext):
 
 @dp.callback_query(FeedbackForm.interested, F.data.in_({"fb:interested:yes", "fb:interested:no"}))
 async def feedback_interested(callback: CallbackQuery, state: FSMContext):
-    """Шаг 1 -> 2: сохраняем ответ ("yes"/"no") и спрашиваем про оплату."""
+    """Шаг 1 -> 2: сохраняем ответ ("yes"/"no") и просим написать пожелания."""
     answer = callback.data.split(":")[-1]
     await mark_answer(callback, FEEDBACK_ANSWER_LABELS["interested"][answer])
     await state.update_data(is_interested=answer)
-    await state.set_state(FeedbackForm.will_pay)
-    await callback.message.answer(
-        "Шаг 2/3. Готовы ли вы оформить платную подписку для снятия лимитов?", reply_markup=FEEDBACK_PAY_KEYBOARD
-    )
-
-
-@dp.callback_query(FeedbackForm.will_pay, F.data.in_({"fb:pay:yes", "fb:pay:free"}))
-async def feedback_will_pay(callback: CallbackQuery, state: FSMContext):
-    """Шаг 2 -> 3: сохраняем ответ ("yes"/"free") и просим написать пожелания."""
-    answer = callback.data.split(":")[-1]
-    await mark_answer(callback, FEEDBACK_ANSWER_LABELS["pay"][answer])
-    await state.update_data(will_pay=answer)
     await state.set_state(FeedbackForm.suggestions)
     question = await callback.message.answer(
-        "Шаг 3/3. Что бы вы хотели добавить или изменить? Напишите одним сообщением.",
+        "Шаг 2/2. Что бы вы хотели добавить или изменить? Напишите одним сообщением.",
         reply_markup=FEEDBACK_TEXT_KEYBOARD,
     )
     # Запоминаем вопрос, чтобы убрать у него кнопку «Отменить», когда придёт ответ
@@ -969,11 +882,11 @@ async def feedback_old_button(callback: CallbackQuery):
     await callback.answer("Этот опрос уже неактивен. Начните заново: /feedback", show_alert=True)
 
 
-# Команды во время шага 3 сюда не попадают: leave_feedback уже отменил опрос, и команда выполняется как обычно
+# Команды во время шага 2 сюда не попадают: leave_feedback уже отменил опрос, и команда выполняется как обычно
 @dp.message(FeedbackForm.suggestions, F.text, ~F.text.startswith("/"))
 async def feedback_suggestions(message: Message, state: FSMContext):
     data = await state.get_data()
-    save_feedback(message.from_user.id, data["is_interested"], data["will_pay"], message.text.strip())
+    save_feedback(message.from_user.id, data["is_interested"], message.text.strip())
     await state.clear()
     if data.get("question_message_id"):
         try:
@@ -1020,8 +933,6 @@ async def send_theory(message: Message, user_id, term=""):
     Справка по термину: term — из команды (/theory AMM), без него — самый сложный термин из last_context.
     Ровно один запрос к GPT, ответ ограничен MAX_ANSWER_TOKENS (agent_5_teacher.py).
     """
-    if not await trial_ok(message, user_id):
-        return
     context = "" if term else get_last_context(user_id)
     logger.info("Справка для user_id=%s: термин %r, last_context %d символов", user_id, term, len(context))
     if not term and not context:
@@ -1071,91 +982,89 @@ async def theory_old_button(callback: CallbackQuery):
 
 
 # ============================================================
-# Подписка (/subscribe, оплата через Crypto Bot — payment.py)
+# Донаты в Telegram Stars (/donate)
 # ============================================================
+# Счёт в звёздах: currency="XTR", provider_token="" (для Stars платёжный провайдер не нужен).
+# Донат добровольный и ничего не открывает. Платёжные данные не храним — только пишем в лог
+# telegram_payment_charge_id (по нему Telegram находит платёж, например для возврата)
 
-SUBSCRIBE_TEXT = (
-    "💳 Подписка на AI Aggregator\n\n"
-    "Полный доступ ко всем функциям: брифинги, ИИ-исследования, учебная справка и вопросы к ИИ.\n"
-    f"Оплата в {ASSET} через @CryptoBot.\n\n"
-    "👇 Выберите тариф:"
+DONATE_PAYLOAD_PREFIX = "donate"
+DONATE_TEXT = (
+    "⭐ Поддержать Crypto Brief 42\n\n"
+    "Бот бесплатный для всех и таким останется. Если он вам полезен, можно поддержать проект "
+    "звёздами Telegram — это помогает оплачивать сервер и запросы к ИИ.\n\n"
+    "Донат добровольный: все функции бота и так доступны без оплаты.\n\n"
+    "👇 Выберите сумму:"
 )
-SUBSCRIBE_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text=f"📅 Месяц — {PLANS['month']['amount']} {ASSET}", callback_data="sub:month")],
-    [InlineKeyboardButton(text=f"💎 Год — {PLANS['year']['amount']} {ASSET}", callback_data="sub:year")],
-])
-INVOICE_ERROR_TEXT = "⚠️ Не удалось создать счёт. Попробуйте позже: /subscribe"
-PAYMENT_UNAVAILABLE_TEXT = "⚠️ Оплата временно недоступна. Попробуйте позже: /subscribe"
-NOT_PAID_TEXT = "Оплата пока не поступила. Если вы уже оплатили — подождите минуту и нажмите ещё раз."
+DONATE_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text=f"⭐ {amount}", callback_data=f"donate:{amount}") for amount in DONATE_AMOUNTS
+]])
+DONATE_INVOICE_ERROR_TEXT = "⚠️ Не удалось создать счёт. Попробуйте позже: /donate"
+DONATE_EXPIRED_TEXT = "Этот счёт устарел. Откройте /donate и выберите сумму заново."
 
 
-def invoice_keyboard(invoice):
-    """Кнопки под счётом: ссылка на оплату (если есть) и «Я оплатил»."""
-    rows = []
-    if invoice["pay_url"]:
-        rows.append([InlineKeyboardButton(text="💳 Оплатить", url=invoice["pay_url"])])
-    rows.append([InlineKeyboardButton(text="✅ Я оплатил", callback_data=f"paid:{invoice['invoice_id']}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+@dp.message(Command("donate"))
+async def cmd_donate(message: Message):
+    # Без check_allowed: поддержать проект может любой, как и оставить отзыв
+    await message.answer(DONATE_TEXT, reply_markup=DONATE_KEYBOARD)
 
 
-@dp.message(Command("subscribe"))
-async def cmd_subscribe(message: Message):
-    if not await check_allowed(message):
-        return
-    await message.answer(SUBSCRIBE_TEXT, reply_markup=SUBSCRIBE_KEYBOARD)
-
-
-@dp.callback_query(F.data.in_({f"sub:{plan}" for plan in PLANS}))
-async def subscribe_plan(callback: CallbackQuery):
-    """Выбран тариф — создаём счёт в Crypto Bot и отправляем ссылку на оплату."""
-    if not await callback_allowed(callback):
+@dp.callback_query(F.data.startswith("donate:"))
+async def donate_amount(callback: CallbackQuery):
+    """Выбрана сумма — отправляем счёт в Telegram Stars."""
+    amount_text = callback.data.partition(":")[2]
+    if not amount_text.isdigit() or int(amount_text) not in DONATE_AMOUNTS:
+        # Кнопка из старого сообщения с другими суммами
+        await callback.answer(DONATE_EXPIRED_TEXT, show_alert=True)
         return
     await callback.answer()
-    # Тестовый счёт «оплачивается» без денег — без токена разрешаем его только администратору
-    if not CRYPTO_BOT_TOKEN and not is_admin(callback.from_user.id):
-        logger.warning("Подписка недоступна: CRYPTO_BOT_TOKEN не задан (user_id=%s)", callback.from_user.id)
-        await callback.message.answer(PAYMENT_UNAVAILABLE_TEXT)
-        return
-    plan = callback.data.partition(":")[2]
-    info = PLANS[plan]
-    invoice = await create_invoice(callback.from_user.id, plan)
-    if invoice is None:
-        await callback.message.answer(INVOICE_ERROR_TEXT)
-        return
-    text = (
-        f"🧾 Счёт: подписка на {info['title'].lower()} — {info['amount']} {ASSET}\n\n"
-        "1. Нажмите «Оплатить» и подтвердите платёж в @CryptoBot.\n"
-        "2. Вернитесь сюда и нажмите «Я оплатил»."
-    )
-    if invoice["pay_url"] is None:
-        text += "\n\n🧪 Тестовый режим: CRYPTO_BOT_TOKEN не задан, ссылки на оплату нет."
-    await callback.message.answer(text, reply_markup=invoice_keyboard(invoice))
-
-
-@dp.callback_query(F.data.startswith("paid:"))
-async def payment_done(callback: CallbackQuery):
-    """Кнопка «Я оплатил»: проверяем счёт в Crypto Bot и продлеваем доступ."""
-    if not await callback_allowed(callback):
-        return
-    user_id = callback.from_user.id
-    invoice_id = callback.data.partition(":")[2]
-    plan = await check_payment(invoice_id, user_id)
-    if plan is None:
-        await callback.answer(NOT_PAID_TEXT, show_alert=True)
-        return
-    await callback.answer()
-    paid_until = activate_subscription(invoice_id, user_id, plan, PLANS[plan]["days"])
+    amount = int(amount_text)
+    # Уникальный payload: по нему pre_checkout_query узнаёт наш счёт
+    payload = f"{DONATE_PAYLOAD_PREFIX}:{amount}:{uuid.uuid4().hex}"
     try:
-        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer_invoice(
+            title="Поддержка Crypto Brief 42",
+            description=f"Добровольный донат {amount} ⭐ на развитие бота. Спасибо, что вы с нами!",
+            payload=payload,
+            currency="XTR",
+            prices=[LabeledPrice(label=f"Донат {amount} ⭐", amount=amount)],
+            provider_token="",
+        )
     except TelegramBadRequest:
-        # Кнопки уже убраны (например, нажали дважды подряд)
-        pass
-    if paid_until is None:
-        await callback.message.answer(f"Этот счёт уже засчитан. {access_status_text(user_id)}")
+        logger.exception("Не удалось отправить счёт на донат: user_id=%s, %s XTR", callback.from_user.id, amount)
+        await callback.message.answer(DONATE_INVOICE_ERROR_TEXT)
         return
-    await callback.message.answer(
-        f"✅ Оплата получена! Спасибо за подписку 🎉\n\n💎 Доступ ко всем функциям до {format_date(paid_until)}"
+    logger.info("Счёт на донат %s XTR для user_id=%s", amount, callback.from_user.id)
+
+
+@dp.pre_checkout_query()
+async def donate_pre_checkout(query: PreCheckoutQuery):
+    """Последняя проверка перед оплатой: Telegram ждёт ответ не дольше 10 секунд."""
+    if query.currency == "XTR" and query.invoice_payload.startswith(f"{DONATE_PAYLOAD_PREFIX}:"):
+        await query.answer(ok=True)
+        return
+    logger.warning("Неизвестный счёт в pre_checkout_query: user_id=%s, payload=%s", query.from_user.id, query.invoice_payload)
+    await query.answer(ok=False, error_message=DONATE_EXPIRED_TEXT)
+
+
+@dp.message(F.successful_payment)
+async def donate_success(message: Message):
+    """Донат прошёл: благодарим и пишем в лог. Никаких доступов за донат не выдаём."""
+    payment = message.successful_payment
+    logger.info(
+        "Донат получен: user_id=%s, %s %s, telegram_payment_charge_id=%s",
+        message.from_user.id, payment.total_amount, payment.currency, payment.telegram_payment_charge_id,
     )
+    await message.answer(
+        f"💛 Спасибо за поддержку! Получено {payment.total_amount} ⭐\n\n"
+        "Это помогает боту работать и развиваться."
+    )
+
+
+# Кнопки «Месяц / Год» и «Я оплатил» из сообщений старой версии бота, когда была платная подписка
+@dp.callback_query(F.data.startswith("sub:") | F.data.startswith("paid:"))
+async def subscription_old_button(callback: CallbackQuery):
+    await callback.answer("Эта кнопка устарела: бот теперь бесплатный для всех. Поддержать проект: /donate", show_alert=True)
 
 
 # ============================================================
@@ -1192,8 +1101,8 @@ async def on_button(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer(stats_text())
         return
 
-    # Брифинг, настройки тем и отзыв доступны всем, как и команды /briefing, /settings и /feedback
-    if action not in ("briefing", "settings", "feedback") and not is_allowed(user_id):
+    # Брифинг, настройки тем, отзыв и донат доступны всем, как и команды /briefing, /settings, /feedback и /donate
+    if action not in ("briefing", "settings", "feedback", "donate") and not is_allowed(user_id):
         logger.warning("Отказано в доступе (кнопка): user_id=%s", callback.from_user.id)
         await callback.answer(f"Доступ закрыт. Ваш Telegram id: {callback.from_user.id}", show_alert=True)
         return
@@ -1202,10 +1111,6 @@ async def on_button(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     logger.info("Кнопка %s от user_id=%s", callback.data, callback.from_user.id)
     message = callback.message
-
-    # Те же функции, что закрыты после пробного периода у команд /top и /briefing
-    if action in ("top", "briefing", "digest") and not await trial_ok(message, user_id):
-        return
 
     if action == "news":
         text = news_text()
@@ -1232,6 +1137,9 @@ async def on_button(callback: CallbackQuery, state: FSMContext):
         return
     elif action == "help":
         await message.answer(help_text(user_id), reply_markup=menu_keyboard(user_id))
+        return
+    elif action == "donate":
+        await message.answer(DONATE_TEXT, reply_markup=DONATE_KEYBOARD)
         return
     # "digest" — кнопка «Краткая сводка» из старых сообщений: сводки больше нет, отвечаем брифингом
     elif action in ("briefing", "digest"):
@@ -1266,8 +1174,6 @@ async def handle_question(message: Message):
     if message.text.startswith("/"):
         await message.answer(UNKNOWN_COMMAND_TEXT)
         return
-    if not await trial_ok(message, message.from_user.id):
-        return
     if not ai_limit_ok(message.from_user.id):
         await message.answer(LIMIT_TEXT)
         return
@@ -1301,8 +1207,8 @@ async def run_bot():
         BotCommand(command="research", description="🔬 ИИ: Исследование — /research вопрос"),
         BotCommand(command="theory", description="📖 Учебная справка по DeFi"),
         BotCommand(command="settings", description="⚙️ Настройки тем"),
-        BotCommand(command="subscribe", description="💳 Подписка"),
         BotCommand(command="feedback", description="💬 Фидбек"),
+        BotCommand(command="donate", description="⭐ Поддержать проект"),
         BotCommand(command="help", description="❓ Справка"),
     ]
     await bot.set_my_commands(commands)
