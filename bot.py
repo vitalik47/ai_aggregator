@@ -22,6 +22,7 @@ Telegram-бот (aiogram 3).
 /feedbacks    — сводка и последние отзывы из /feedback — только для ADMIN_ID, скрыта из справки и меню
 /donate       — добровольный донат в Telegram Stars (currency XTR): кнопки с суммами DONATE_AMOUNTS из config.py.
                 Донат ничего не открывает: все функции бота бесплатны для всех
+/paysupport   — помощь по платежам (донатам): куда писать о проблеме или возврате
 Любой текст   — вопрос Агенту №3 (текст с «/» — неизвестная команда, в ИИ не отправляется)
 
 Бот бесплатный: все функции доступны всем пользователям без оплаты.
@@ -156,7 +157,8 @@ COMMANDS_TEXT = (
     "/feedback — Оставить отзыв о боте\n"
     "/help — Эта справка\n\n"
     "⭐ Поддержка\n"
-    "Бот бесплатный для всех. Если он вам полезен — поддержите проект звёздами Telegram: /donate"
+    "Бот бесплатный для всех. Если он вам полезен — поддержите проект звёздами Telegram: /donate\n"
+    "/paysupport — Помощь по донатам и возвратам"
 )
 
 # Приветствие на /start
@@ -1001,12 +1003,28 @@ DONATE_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[[
 ]])
 DONATE_INVOICE_ERROR_TEXT = "⚠️ Не удалось создать счёт. Попробуйте позже: /donate"
 DONATE_EXPIRED_TEXT = "Этот счёт устарел. Откройте /donate и выберите сумму заново."
+# /paysupport: Telegram требует, чтобы бот, принимающий оплату, отвечал на эту команду
+PAYSUPPORT_TEXT = (
+    "💬 Помощь по платежам\n\n"
+    "Донаты в боте добровольные: за них не выдаются никакие функции, всё и так бесплатно.\n\n"
+    "Если с донатом что-то пошло не так (звёзды списались дважды, ошиблись суммой и т.п.) "
+    "или вы хотите вернуть звёзды — напишите нам через /feedback: укажите дату и сумму доната. "
+    "Мы разберёмся и при необходимости вернём звёзды.\n\n"
+    "Справка Telegram о звёздах: https://telegram.org/faq#stars"
+)
 
 
 @dp.message(Command("donate"))
 async def cmd_donate(message: Message):
     # Без check_allowed: поддержать проект может любой, как и оставить отзыв
     await message.answer(DONATE_TEXT, reply_markup=DONATE_KEYBOARD)
+
+
+@dp.message(Command("paysupport"))
+async def cmd_paysupport(message: Message):
+    # Без check_allowed: помощь по платежам должна быть доступна любому, кто платил
+    logger.info("/paysupport от user_id=%s", message.from_user.id)
+    await message.answer(PAYSUPPORT_TEXT, link_preview_options=NO_LINK_PREVIEW)
 
 
 @dp.callback_query(F.data.startswith("donate:"))
@@ -1209,6 +1227,7 @@ async def run_bot():
         BotCommand(command="settings", description="⚙️ Настройки тем"),
         BotCommand(command="feedback", description="💬 Фидбек"),
         BotCommand(command="donate", description="⭐ Поддержать проект"),
+        BotCommand(command="paysupport", description="💬 Помощь по донатам"),
         BotCommand(command="help", description="❓ Справка"),
     ]
     await bot.set_my_commands(commands)
